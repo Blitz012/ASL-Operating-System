@@ -1,0 +1,14 @@
+data/
+venv/
+*.mlpackage
+
+# Compiled / downloaded model bundles (re-fetchable redistributable assets)
+*.task
+models/
+
+# Python build artifacts
+__pycache__/
+*.pyc
+
+# Generated feature datasets (derived from data/, regenerable via script 02)
+processed_data/
