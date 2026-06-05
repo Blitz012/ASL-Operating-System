@@ -131,15 +131,27 @@
 - Script 1 also exports `FEATURE_DIM` and `DEFAULT_MODEL_PATH`, which Script 2
   reuses to avoid duplicated constants.
 
-### Normalization math (translation + scale invariance)
+### Normalization math (translation + UNIFORM scale invariance)
 - Vector is **63-D** (21 landmarks × x,y,z).
 - Step 1 — translate: subtract wrist (landmark 0) → wrist at origin (removes
   position in frame).
-- Step 2 — scale: divide by the **max landmark-to-wrist Euclidean distance** →
-  removes apparent hand size / camera distance; all components land in [-1, 1]
-  and the max radius is exactly 1.0.
-- Verified by `--selftest`: applying an arbitrary translation + 3.5× scale to a
-  synthetic hand yields an identical vector (max abs diff ≈ 2.4e-9).
+- Step 2 — **uniform** scale: divide ALL x/y/z by a SINGLE scalar = the
+  wrist→middle-finger-MCP (landmark 0→9) Euclidean distance, i.e. the **palm
+  length**. Isotropic → aspect ratio preserved; MCP9 lands at radius 1.0,
+  fingertips extend beyond for tall gestures.
+- Verified by `--selftest`: translation+uniform-scale invariance, MCP9 radius
+  == 1.0, and an explicit aspect-ratio-preservation check.
+
+> **Week-3 fix (normalization v2).** The original Step 2 divided by the **max**
+> landmark-to-wrist distance. That is still uniform scaling (NOT per-axis
+> Min-Max — a common misdiagnosis), but it couples the scale to whichever finger
+> is most extended: a tall 'W' (fingertip = farthest point) and a compact 'O'
+> both get their farthest point forced to radius 1.0, collapsing their scale
+> difference → confident W→O misclassification. Switching the scalar to the
+> pose-stable palm length keeps tall vs compact distinct (demo: normalized
+> middle-fingertip y = 3.0 tall vs 1.2 compact). The math lives only in
+> `01_extract_landmarks.py`; `02` and `04` import it, so the change is global.
+> Requires re-extracting the npz and retraining (features changed).
 
 ### ⚠️ Dataset NOT staged yet
 - `data/` is **empty** except for an empty nested `data/data/` folder. The

@@ -61,6 +61,10 @@ NUM_LANDMARKS = 21
 FEATURE_DIM = NUM_LANDMARKS * 3
 # MediaPipe landmark index of the wrist, used as the normalization origin.
 WRIST_INDEX = 0
+# MediaPipe landmark index of the middle-finger MCP (knuckle). The wrist->MCP9
+# distance is the palm length — a pose-STABLE anatomical reference used as the
+# single uniform-scaling scalar (see LandmarkNormalizer.normalize).
+MIDDLE_MCP_INDEX = 9
 # Default number of hands the DETECTOR is allowed to find. Per the council
 # deliberation (one-vs-two hands), we detect up to 2 hands for forward
 # compatibility and richer live feedback, while the trained feature vector
@@ -99,8 +103,18 @@ class LandmarkNormalizer:
 
     The transform produces a feature vector that is invariant to:
       * Translation — where the hand sits in the frame (we re-center on wrist).
-      * Scale        — how close the hand is to the camera (we divide by the
-                       hand's own spatial extent).
+      * Scale        — how close the hand is to the camera (we divide by a
+                       single pose-stable scalar: the palm length).
+
+    Scaling is UNIFORM (isotropic): every x/y/z is divided by the SAME scalar —
+    the wrist -> middle-finger-MCP (landmark 0 -> 9) Euclidean distance — so the
+    hand's aspect ratio (tall 'W' vs compact 'O') is preserved exactly.
+
+    Why the palm length and not the max landmark distance: the palm (wrist->MCP9)
+    is roughly constant regardless of finger pose, so it is a stable unit. Using
+    the *max* landmark distance instead couples the scale to whichever finger is
+    most extended, which shrinks tall gestures more than compact ones and can
+    make distinct signs (e.g. 'W' vs 'O') collapse toward each other.
 
     The resulting 63-D vector therefore encodes *pose/shape* only, which is the
     signal we want to learn from for ASL classification.
@@ -147,10 +161,11 @@ class LandmarkNormalizer:
         Steps:
           1. Translate: subtract the wrist coordinate so the wrist sits at the
              origin. This removes absolute position in the frame.
-          2. Scale: divide every coordinate by the maximum Euclidean distance
-             from the origin (wrist) to any landmark. This removes apparent
-             hand size, i.e. distance from the camera. The resulting points lie
-             within a unit ball (max radius == 1.0).
+          2. Scale (UNIFORM): compute ONE scalar — the Euclidean distance from
+             the wrist (landmark 0) to the middle-finger MCP (landmark 9), i.e.
+             the palm length — and divide ALL x/y/z by it. A single divisor
+             preserves the hand's aspect ratio; the MCP joint ends up at radius
+             1.0 and fingertips extend beyond it for tall gestures.
           3. Flatten the (21, 3) array row-major into a length-63 vector.
 
         Args:
@@ -164,10 +179,11 @@ class LandmarkNormalizer:
         # 1. Translation invariance — re-center on the wrist.
         centered = pts - pts[WRIST_INDEX]
 
-        # 2. Scale invariance — normalize by the largest landmark-to-wrist
-        #    distance. Using the max radius keeps every component in [-1, 1].
-        distances = np.linalg.norm(centered, axis=1)
-        scale = distances.max()
+        # 2. Uniform scale invariance — divide every coordinate by the SINGLE
+        #    palm-length scalar (wrist -> middle-finger MCP). Isotropic scaling
+        #    keeps the aspect ratio intact, and the palm reference is stable
+        #    across finger poses (unlike max-distance scaling).
+        scale = np.linalg.norm(centered[MIDDLE_MCP_INDEX])
         normalized = centered / (scale + cls.EPSILON)
 
         # 3. Flatten to the canonical 63-D feature vector.
@@ -203,8 +219,16 @@ class LandmarkNormalizer:
         ok_shape = v_base.shape == (FEATURE_DIM,)
         ok_invariant = np.allclose(v_base, v_transformed, atol=1e-9)
         ok_objpath = np.allclose(v_base, v_objpath, atol=1e-12)
-        max_radius = np.linalg.norm(v_base.reshape(NUM_LANDMARKS, 3), axis=1).max()
-        ok_unit = np.isclose(max_radius, 1.0, atol=1e-9)
+        # Under uniform palm-length scaling, the middle-finger MCP (landmark 9)
+        # must sit at exactly radius 1.0 (it IS the scale reference).
+        pts_norm = v_base.reshape(NUM_LANDMARKS, 3)
+        mcp_radius = np.linalg.norm(pts_norm[MIDDLE_MCP_INDEX])
+        ok_unit = np.isclose(mcp_radius, 1.0, atol=1e-9)
+        # Aspect-ratio preservation: scaling a hand taller along y must change
+        # the normalized vector (an aspect-ratio-destroying scheme would not).
+        tall = base.copy()
+        tall[:, 1] *= 2.0          # stretch vertically
+        ok_aspect = not np.allclose(cls.normalize(tall), v_base, atol=1e-6)
 
         print("[selftest] feature shape              :", v_base.shape,
               "OK" if ok_shape else "FAIL")
@@ -213,10 +237,12 @@ class LandmarkNormalizer:
               f"(max abs diff = {np.abs(v_base - v_transformed).max():.2e})")
         print("[selftest] Tasks-object code path     :",
               "OK" if ok_objpath else "FAIL")
-        print("[selftest] max radius == 1.0          :",
-              f"{max_radius:.6f}", "OK" if ok_unit else "FAIL")
+        print("[selftest] MCP9 radius == 1.0         :",
+              f"{mcp_radius:.6f}", "OK" if ok_unit else "FAIL")
+        print("[selftest] aspect ratio preserved     :",
+              "OK" if ok_aspect else "FAIL")
 
-        return ok_shape and ok_invariant and ok_objpath and ok_unit
+        return ok_shape and ok_invariant and ok_objpath and ok_unit and ok_aspect
 
 
 class RealTimeLandmarkExtractor:
