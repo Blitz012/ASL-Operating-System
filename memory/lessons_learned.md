@@ -1,5 +1,69 @@
 # Lessons Learned
 
+## Week 3 — Real-time inference robustness ("M black hole" fix)
+
+**Symptom:** the live predictor confidently misclassified many gestures as **M**;
+closed-fist letters (M/N/T/S/A/E) overlap and differ mainly in thumb position.
+
+**Diagnosis (do this BEFORE fixing — it's cheap and decisive):**
+- Class balance: M=907 vs mean 861 → NOT a prior/imbalance issue.
+- Train/infer parity: `02` and `04` both import `normalize()`/`extract_features()`
+  from `01` → identical by construction (no train/serve code skew).
+- Clean test set: M predicted exactly as often as true (180=180), 99.94% acc.
+  → **The black hole is a LIVE distribution-shift problem, not in-distribution.**
+  This validated augmentation + engineered features over a "hunt for a bug" path.
+
+**The 4 candidate fixes were deliberated via `/council`. Outcome: it's the wrong
+framing to pick one — stack them, and fold the weak/ harmful ones' INTENT in:**
+- **#3 Data augmentation** — best risk-adjusted fix (train-only, zero inference
+  risk). Implemented in `01.augment_coords_batch`: in-plane rotation ±15° about
+  the wrist (this is also #1 "rotational invariance" done robustly, without the
+  brittle short-vector canonicalization that fails on closed fists) + xy jitter
+  + **larger Z jitter** (this is #4 "Z reality" done right — teach that depth is
+  noisy instead of DELETING it; dropping Z would amputate the thumb-tuck signal
+  that separates M/N/T). Applied per-epoch in `03`.
+- **#2 Feature engineering** — append 14 geometric features to the 63 coords →
+  **77-D** input: 4 thumb-tip→fingertip distances, 5 fingertip→wrist distances,
+  5 finger curl angles. These hand the small ANE net the exact thumb geometry it
+  can't reliably extract from the collapsed point cloud. Defined ONCE in
+  `01.extract_features`; `02` (training) and `04` (inference) both use it.
+- **#1 standalone rotation** and **#4 Z-pruning**: deliberately NOT done as
+  proposed (council judged them weak/net-negative); their intent is folded into
+  augmentation as above.
+- **Off-menu (judge's reframe, the real UX win):** calibration + gating, since
+  none of the 4 fix "*confidently* wrong". Added **label smoothing 0.05** in
+  `03`, and in `04`: **temporal smoothing** (mean probs over last 7 frames) +
+  an **abstain gate** (top-1 < 0.5 OR top1−top2 margin < 0.15 → show "?" instead
+  of guessing). No-hand resets the smoothing buffer.
+
+**Key engineering choices:**
+- Augment in COORDINATE space (not raw pixels): rotation about the wrist origin
+  commutes with the palm-length uniform scaling, so rotating normalized coords ==
+  rotating raw then normalizing; MCP9 stays at radius 1. Engineered
+  distances/angles are recomputed from augmented coords (verified rotation-
+  invariant in selftest).
+- npz schema **v3** now stores `coords` (63-D normalized) so `03` can augment +
+  re-featurize each epoch; the 77-D features are derived downstream, never stored.
+- Single source of truth in `01`: `COORD_DIM=63`, `ENGINEERED_DIM=14`,
+  `FEATURE_DIM=77`. `02`/`03`/`04` import these — no magic numbers.
+
+**Results (after retrain, 60 epochs, augmentation + label smoothing):**
+- Validation 99.98%, held-out test **99.94%** (loss 0.38 — the floor is from
+  label smoothing, not a regression). ⚠️ As before, clean-dataset accuracy can't
+  show the live improvement; the real test is the camera. The augmentation +
+  gating are what should reduce the live M collapse.
+
+**Core ML I/O changed:** input `landmarks` is now **[1, 77]** float32
+(63 coords ++ 14 engineered). Build it with `01.extract_features()`. Outputs
+unchanged: `classLabel` (String) + `classLabel_probs` (dict).
+
+**Run note:** the live camera still cannot be launched from the agent's
+background shell (macOS `not authorized to capture video`) — must be run from a
+user Terminal/IDE with Camera permission. Model load + inference path verified
+headless; only frame capture is gated by TCC.
+
+---
+
 ## Week 2 — Model Architecture, Training & Core ML Export
 
 ### ⚠️ Data-labeling bug found & fixed (critical)

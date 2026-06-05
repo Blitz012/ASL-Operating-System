@@ -66,6 +66,7 @@ def _load_from_script1():
     spec.loader.exec_module(module)  # type: ignore[union-attr]
     return (
         module.LandmarkNormalizer,
+        module.COORD_DIM,
         module.FEATURE_DIM,
         module.DEFAULT_MODEL_PATH,
         module.DEFAULT_NUM_HANDS,
@@ -74,8 +75,12 @@ def _load_from_script1():
 
 
 # Bumped whenever the on-disk .npz contract changes, so downstream loaders can
-# branch safely. v1 = original 63-D one-hand archive (no version field).
-SCHEMA_VERSION = "asl-hg/onehand-63d/v2"
+# branch safely.
+#   v1 = original 63-D one-hand archive (no version field)
+#   v2 = + splits/schema_version, palm-length normalization
+#   v3 = store 'coords' (63-D normalized) for on-the-fly augmentation in 03;
+#        engineered features (-> 77-D) are derived downstream, not stored here.
+SCHEMA_VERSION = "asl-hg/onehand-coords63/v3"
 
 
 class DatasetProcessor:
@@ -93,6 +98,7 @@ class DatasetProcessor:
 
         (
             self.normalizer,
+            self.coord_dim,
             self.feature_dim,
             default_model,
             default_num_hands,
@@ -228,7 +234,7 @@ class DatasetProcessor:
         if features:
             x = np.vstack(features).astype(np.float32)
         else:
-            x = np.empty((0, self.feature_dim), dtype=np.float32)
+            x = np.empty((0, self.coord_dim), dtype=np.float32)
         y = np.asarray(labels, dtype="<U16")
         s = np.asarray(splits, dtype="<U16")
         return x, y, s
@@ -264,7 +270,7 @@ class DatasetProcessor:
             hand_landmarks = result.hand_landmarks[primary]
             vector = self.normalizer.normalize(hand_landmarks)
 
-            if vector.shape[0] != self.feature_dim:
+            if vector.shape[0] != self.coord_dim:
                 print(
                     f"[skip] Unexpected vector dim {vector.shape[0]} for {img_path}",
                     file=sys.stderr,
@@ -281,32 +287,34 @@ class DatasetProcessor:
     def save(
         self,
         out_path: Path,
-        features: np.ndarray,
+        coords: np.ndarray,
         labels: np.ndarray,
         splits: np.ndarray = None,
     ) -> None:
-        """Save features + labels (+ optional split) to a compressed .npz archive.
+        """Save normalized COORDS + labels (+ optional split) to a .npz archive.
 
-        Council decision (one-vs-two hands): we deliberately do NOT persist a
-        second hand here. The ASL-HG source images remain on disk, so the
-        feature extraction is fully reproducible — re-running this script with a
-        future two-handed schema costs nothing and loses nothing. The real
-        insurance against irreversible loss is retaining the source media, not
-        eagerly storing an always-empty second hand for a one-handed dataset.
-        A `schema_version` field is written so downstream loaders branch safely.
+        We store the 63-D palm-length-normalized coordinates (NOT the final
+        77-D feature vector) so that 03_train_model.py can apply per-epoch
+        augmentation in coordinate space and then derive the engineered features
+        — keeping a single feature definition (in 01) for train and inference.
+
+        Council decision (one-vs-two hands) still holds: we do NOT persist a
+        second hand; the ASL-HG source images remain on disk so extraction is
+        fully reproducible. A `schema_version` field lets loaders branch safely.
         """
-        # Forward-compat guard: the model's input contract is exactly 63-D.
-        assert features.shape[1] == self.feature_dim, (
-            f"feature width {features.shape[1]} != FEATURE_DIM {self.feature_dim}"
+        # Guard: stored array must be the 63-D coordinate block.
+        assert coords.shape[1] == self.coord_dim, (
+            f"coord width {coords.shape[1]} != COORD_DIM {self.coord_dim}"
         )
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         classes = np.unique(labels)
         arrays = dict(
-            features=features,
+            coords=coords,
             labels=labels,
             classes=classes,
-            feature_dim=np.int64(self.feature_dim),
+            coord_dim=np.int64(self.coord_dim),
+            feature_dim=np.int64(self.feature_dim),   # full model input (77)
             schema_version=np.asarray(SCHEMA_VERSION),
             max_num_hands_detected=np.int64(self.max_num_hands),
         )
@@ -315,7 +323,7 @@ class DatasetProcessor:
         np.savez_compressed(out_path, **arrays)
         print(f"\n[saved] {out_path}")
         print(f"        schema_version : {SCHEMA_VERSION}")
-        print(f"        features shape : {features.shape}")
+        print(f"        coords shape   : {coords.shape}  (model input dim: {self.feature_dim})")
         print(f"        labels shape   : {labels.shape}")
         print(f"        num classes    : {classes.shape[0]} -> {list(classes)}")
         if splits is not None:
@@ -358,8 +366,8 @@ def main() -> int:
     print(f"[config] out      = {args.out}\n")
 
     processor = DatasetProcessor(data_dir=args.data_dir, model_path=args.model)
-    features, labels, splits = processor.process()
-    processor.save(args.out, features, labels, splits)
+    coords, labels, splits = processor.process()
+    processor.save(args.out, coords, labels, splits)
     processor.print_summary()
     return 0
 

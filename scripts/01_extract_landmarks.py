@@ -54,17 +54,103 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "hand_landmarker.task"
 
 # Number of landmarks MediaPipe Hands returns per detected hand.
 NUM_LANDMARKS = 21
-# Each landmark carries (x, y, z) -> 63-dimensional flattened feature vector.
-# NOTE: this is the PER-HAND feature dimension and the single source of truth
-# for the model's input contract. Both scripts derive shapes from it. The model
-# stays one-handed (63-D) per the council decision; detection runs at 2 hands.
-FEATURE_DIM = NUM_LANDMARKS * 3
+# Raw normalized-coordinate dimension (21 landmarks x xyz).
+COORD_DIM = NUM_LANDMARKS * 3
 # MediaPipe landmark index of the wrist, used as the normalization origin.
 WRIST_INDEX = 0
 # MediaPipe landmark index of the middle-finger MCP (knuckle). The wrist->MCP9
 # distance is the palm length — a pose-STABLE anatomical reference used as the
 # single uniform-scaling scalar (see LandmarkNormalizer.normalize).
 MIDDLE_MCP_INDEX = 9
+
+# --- Engineered geometric features (Week-3 "M black hole" fix) ---------------
+# Closed-fist letters (M/N/T/S/A/E) collapse the raw landmark cloud; they differ
+# mainly in THUMB placement. We hand-feed the discriminative geometry so a small
+# ANE-friendly net cannot ignore it. All distances are computed on the
+# palm-length-normalized coords (so they share the model's scale unit); angles
+# are scale/rotation invariant by construction.
+THUMB_TIP = 4
+FINGERTIPS = (4, 8, 12, 16, 20)            # thumb, index, middle, ring, pinky tips
+OTHER_TIPS = (8, 12, 16, 20)               # non-thumb fingertips
+# (a, b, c): curl angle measured AT joint b, between segments b->a and b->c.
+CURL_JOINTS = ((2, 3, 4), (5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20))
+ENGINEERED_DIM = len(OTHER_TIPS) + len(FINGERTIPS) + len(CURL_JOINTS)  # 4+5+5 = 14
+
+# Full model input contract: normalized coords ++ engineered features.
+FEATURE_DIM = COORD_DIM + ENGINEERED_DIM   # 63 + 14 = 77
+
+# Default number of hands the DETECTOR is allowed to find. Per the council
+# deliberation (one-vs-two hands), we detect up to 2 hands for forward
+# compatibility and richer live feedback, while the trained feature vector
+# remains one hand until a two-handed dataset/command requirement exists.
+DEFAULT_NUM_HANDS = 2
+
+
+def engineered_features_batch(coords: np.ndarray) -> np.ndarray:
+    """Compute the (B, ENGINEERED_DIM) geometric features from normalized coords.
+
+    Args:
+        coords: (B, 21, 3) palm-length-normalized landmark coordinates.
+    Returns:
+        (B, 14) float64: [4 thumb->fingertip dists, 5 fingertip->wrist dists,
+        5 finger curl angles].
+    """
+    eps = 1e-8
+    coords = np.asarray(coords, dtype=np.float64)
+    thumb = coords[:, THUMB_TIP:THUMB_TIP + 1, :]                 # (B,1,3)
+    d_thumb = np.linalg.norm(coords[:, OTHER_TIPS, :] - thumb, axis=2)  # (B,4)
+    wrist = coords[:, WRIST_INDEX:WRIST_INDEX + 1, :]            # (B,1,3)
+    d_wrist = np.linalg.norm(coords[:, FINGERTIPS, :] - wrist, axis=2)  # (B,5)
+    angles = []
+    for a, b, c in CURL_JOINTS:
+        v1 = coords[:, a] - coords[:, b]
+        v2 = coords[:, c] - coords[:, b]
+        cos = (v1 * v2).sum(axis=1) / (
+            np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1) + eps
+        )
+        angles.append(np.arccos(np.clip(cos, -1.0, 1.0)))
+    angles = np.stack(angles, axis=1)                            # (B,5)
+    return np.concatenate([d_thumb, d_wrist, angles], axis=1)
+
+
+def features_from_coords_batch(coords: np.ndarray) -> np.ndarray:
+    """Map (B, 21, 3) normalized coords -> (B, FEATURE_DIM) model input vectors."""
+    coords = np.asarray(coords, dtype=np.float64)
+    b = coords.shape[0]
+    flat = coords.reshape(b, COORD_DIM)
+    return np.concatenate([flat, engineered_features_batch(coords)], axis=1)
+
+
+def augment_coords_batch(
+    coords: np.ndarray,
+    rng,
+    max_deg: float = 15.0,
+    xy_jitter: float = 0.01,
+    z_jitter: float = 0.02,
+) -> np.ndarray:
+    """Augment normalized coords in-place-safe (returns a new array).
+
+    Folds in the *intent* of the rejected standalone fixes:
+      * #1 rotational tilt -> random in-plane rotation about the wrist origin
+        (valid in normalized space: rotation commutes with uniform scaling, and
+        the wrist sits at the origin, so MCP9 stays at radius 1).
+      * #4 unstable Z       -> larger Gaussian jitter on Z than on X/Y, teaching
+        the model that depth is noisy rather than deleting it.
+    Args:
+        coords: (B, 21, 3) normalized coords.
+        rng:    a numpy Generator.
+    """
+    coords = np.asarray(coords, dtype=np.float64)
+    out = coords.copy()
+    b = out.shape[0]
+    theta = np.deg2rad(rng.uniform(-max_deg, max_deg, size=b))
+    cos, sin = np.cos(theta)[:, None], np.sin(theta)[:, None]
+    x, y = out[:, :, 0].copy(), out[:, :, 1].copy()
+    out[:, :, 0] = x * cos - y * sin
+    out[:, :, 1] = x * sin + y * cos
+    out[:, :, :2] += rng.normal(0.0, xy_jitter, size=out[:, :, :2].shape)
+    out[:, :, 2] += rng.normal(0.0, z_jitter, size=out[:, :, 2].shape)
+    return out
 # Default number of hands the DETECTOR is allowed to find. Per the council
 # deliberation (one-vs-two hands), we detect up to 2 hands for forward
 # compatibility and richer live feedback, while the trained feature vector
@@ -186,8 +272,18 @@ class LandmarkNormalizer:
         scale = np.linalg.norm(centered[MIDDLE_MCP_INDEX])
         normalized = centered / (scale + cls.EPSILON)
 
-        # 3. Flatten to the canonical 63-D feature vector.
+        # 3. Flatten to the canonical 63-D coordinate vector.
         return normalized.flatten()
+
+    @classmethod
+    def extract_features(cls, landmarks) -> np.ndarray:
+        """Return the FULL model input vector for one hand: coords ++ engineered.
+
+        Shape (FEATURE_DIM,) == (77,). This is what 02 (training) and 04 (live
+        inference) feed the model — defined ONCE here to guarantee parity.
+        """
+        coords = cls.normalize(landmarks).reshape(1, NUM_LANDMARKS, 3)
+        return features_from_coords_batch(coords)[0]
 
     @classmethod
     def selftest(cls) -> bool:
@@ -216,7 +312,7 @@ class LandmarkNormalizer:
         mock_list = [_LM(*row) for row in base]
         v_objpath = cls.normalize(mock_list)
 
-        ok_shape = v_base.shape == (FEATURE_DIM,)
+        ok_shape = v_base.shape == (COORD_DIM,)
         ok_invariant = np.allclose(v_base, v_transformed, atol=1e-9)
         ok_objpath = np.allclose(v_base, v_objpath, atol=1e-12)
         # Under uniform palm-length scaling, the middle-finger MCP (landmark 9)
@@ -230,7 +326,21 @@ class LandmarkNormalizer:
         tall[:, 1] *= 2.0          # stretch vertically
         ok_aspect = not np.allclose(cls.normalize(tall), v_base, atol=1e-6)
 
-        print("[selftest] feature shape              :", v_base.shape,
+        # Full feature vector (coords ++ engineered) and single/batch parity.
+        feat = cls.extract_features(base)
+        ok_feat = feat.shape == (FEATURE_DIM,)
+        coords1 = v_base.reshape(1, NUM_LANDMARKS, 3)
+        ok_parity = np.allclose(feat, features_from_coords_batch(coords1)[0], atol=1e-12)
+        # In-plane rotation augmentation must NOT change the engineered features
+        # (distances/angles are rotation-invariant) -> proves engineered signal
+        # is orientation-robust by construction.
+        rng2 = np.random.default_rng(7)
+        rot = augment_coords_batch(coords1, rng2, max_deg=15.0, xy_jitter=0.0, z_jitter=0.0)
+        eng_base = engineered_features_batch(coords1)[0]
+        eng_rot = engineered_features_batch(rot)[0]
+        ok_roteng = np.allclose(eng_base, eng_rot, atol=1e-9)
+
+        print("[selftest] coord shape == 63          :", v_base.shape,
               "OK" if ok_shape else "FAIL")
         print("[selftest] translation+scale invariant:",
               "OK" if ok_invariant else "FAIL",
@@ -241,8 +351,15 @@ class LandmarkNormalizer:
               f"{mcp_radius:.6f}", "OK" if ok_unit else "FAIL")
         print("[selftest] aspect ratio preserved     :",
               "OK" if ok_aspect else "FAIL")
+        print("[selftest] full feature dim == 77     :", feat.shape,
+              "OK" if ok_feat else "FAIL")
+        print("[selftest] single/batch parity        :",
+              "OK" if ok_parity else "FAIL")
+        print("[selftest] engineered rot-invariant   :",
+              "OK" if ok_roteng else "FAIL")
 
-        return ok_shape and ok_invariant and ok_objpath and ok_unit and ok_aspect
+        return (ok_shape and ok_invariant and ok_objpath and ok_unit
+                and ok_aspect and ok_feat and ok_parity and ok_roteng)
 
 
 class RealTimeLandmarkExtractor:

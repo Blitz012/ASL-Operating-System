@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import importlib.util
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -55,6 +56,21 @@ COREML_PATH = PROCESSED_DIR / "ASLClassifier.mlpackage"
 RANDOM_SEED = 42
 
 
+def _load_landmark_lib():
+    """Import the shared feature/augmentation helpers from 01_extract_landmarks.py.
+
+    Guarantees the SAME engineered-feature definition is used for training here
+    and for live inference in 04 (single source of truth, no skew).
+    """
+    src = SCRIPT_DIR / "01_extract_landmarks.py"
+    if not src.exists():
+        raise FileNotFoundError(f"Cannot find sibling script: {src}")
+    spec = importlib.util.spec_from_file_location("extract_landmarks", src)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
 # ===========================================================================
 # Block 1 — Data Ingestion & Preprocessing
 # ===========================================================================
@@ -66,12 +82,17 @@ class DataModule:
         self.val_fraction = val_fraction
         self.encoder = None          # sklearn LabelEncoder
         self.class_labels: List[str] = []
-        self.feature_dim: int = 0
+        self.lib = _load_landmark_lib()
+        self.coord_dim = self.lib.COORD_DIM       # 63
+        self.feature_dim = self.lib.FEATURE_DIM   # 77 (model input)
+        self.num_landmarks = self.lib.NUM_LANDMARKS
 
     def load(self):
-        """Return (X_train, y_train, X_val, y_val, X_test, y_test).
+        """Return (C_train, y_train, C_val, y_val, C_test, y_test).
 
-        X_test/y_test are empty arrays when no 'test' split is present.
+        C_* are COORDS of shape (n, 21, 3) — NOT final features. Augmentation is
+        applied to coords during training, then features are derived via the
+        shared 01 featurizer. C_test is empty when no 'test' split is present.
         """
         from sklearn.preprocessing import LabelEncoder
         from sklearn.model_selection import train_test_split
@@ -83,51 +104,56 @@ class DataModule:
             )
 
         data = np.load(self.npz_path, allow_pickle=False)
-        X = data["features"].astype(np.float32)
+        # v3 stores 'coords'; fall back to legacy 'features' (which were the
+        # 63-D normalized coords under the old schema).
+        if "coords" in data.files:
+            flat = data["coords"].astype(np.float32)
+        elif "features" in data.files and data["features"].shape[1] == self.coord_dim:
+            flat = data["features"].astype(np.float32)
+        else:
+            raise ValueError(
+                "npz has no 63-D 'coords' array. Re-run 02_process_dataset.py "
+                "(schema v3 stores normalized coords for augmentation)."
+            )
+        C = flat.reshape(-1, self.num_landmarks, 3)
         y_str = data["labels"].astype(str)
         splits = data["splits"].astype(str) if "splits" in data.files else None
-        self.feature_dim = int(data["feature_dim"]) if "feature_dim" in data.files else X.shape[1]
 
-        # Sanity guard against the earlier mislabeling bug.
         uniq = sorted(set(y_str.tolist()))
         if set(uniq) <= {"train", "test", "all"}:
             raise ValueError(
                 f"Labels look like split names {uniq}, not ASL classes. "
                 "Re-run 02_process_dataset.py (the leaf-folder label fix)."
             )
-        print(f"[data] loaded {X.shape[0]} samples, dim={X.shape[1]}, "
-              f"{len(uniq)} classes: {uniq}")
+        print(f"[data] loaded {C.shape[0]} samples, coords={C.shape[1:]}, "
+              f"model_input_dim={self.feature_dim}, {len(uniq)} classes")
 
-        # Encode labels -> integers and persist the schema.
         self.encoder = LabelEncoder().fit(y_str)
         self.class_labels = list(self.encoder.classes_)
         y = self.encoder.transform(y_str).astype(np.int64)
         self._save_label_map()
 
-        # Choose the training pool: prefer the official 'train' split.
         if splits is not None and "train" in set(splits.tolist()):
-            train_mask = splits == "train"
-            test_mask = splits == "test"
-            X_pool, y_pool = X[train_mask], y[train_mask]
-            X_test, y_test = X[test_mask], y[test_mask]
-            print(f"[data] using official split: train_pool={X_pool.shape[0]}, "
-                  f"held-out test={X_test.shape[0]}")
+            tr_m, te_m = splits == "train", splits == "test"
+            C_pool, y_pool = C[tr_m], y[tr_m]
+            C_test, y_test = C[te_m], y[te_m]
+            print(f"[data] official split: train_pool={C_pool.shape[0]}, "
+                  f"held-out test={C_test.shape[0]}")
         else:
-            X_pool, y_pool = X, y
-            X_test = np.empty((0, X.shape[1]), np.float32)
+            C_pool, y_pool = C, y
+            C_test = np.empty((0, self.num_landmarks, 3), np.float32)
             y_test = np.empty((0,), np.int64)
             print("[data] no official split found; 80/20 over all data")
 
-        # Stratified 80/20 train/val split on the pool.
-        X_tr, X_val, y_tr, y_val = train_test_split(
-            X_pool, y_pool,
+        C_tr, C_val, y_tr, y_val = train_test_split(
+            C_pool, y_pool,
             test_size=self.val_fraction,
             stratify=y_pool,
             random_state=RANDOM_SEED,
         )
-        print(f"[data] train={X_tr.shape[0]}  val={X_val.shape[0]}  "
-              f"test={X_test.shape[0]}")
-        return X_tr, y_tr, X_val, y_val, X_test, y_test
+        print(f"[data] train={C_tr.shape[0]}  val={C_val.shape[0]}  "
+              f"test={C_test.shape[0]}")
+        return C_tr, y_tr, C_val, y_val, C_test, y_test
 
     def _save_label_map(self) -> None:
         """Persist the label<->int mapping to JSON."""
@@ -175,14 +201,16 @@ def build_mlp(input_dim: int, num_classes: int, hidden: Tuple[int, ...]):
 # Block 3 — Execution Framework (training loop)
 # ===========================================================================
 class Trainer:
-    def __init__(self, model, device, lr: float) -> None:
+    def __init__(self, model, device, lr: float, label_smoothing: float = 0.05) -> None:
         import torch.nn as nn
         import torch.optim as optim
 
         self.torch = __import__("torch")
         self.model = model.to(device)
         self.device = device
-        self.criterion = nn.CrossEntropyLoss()
+        # Label smoothing tempers the over-confident softmax that drives the
+        # "confident M" black hole on off-distribution inputs.
+        self.criterion = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
         self.optimizer = optim.Adam(model.parameters(), lr=lr)
 
     def _loader(self, X, y, batch_size: int, shuffle: bool):
@@ -204,15 +232,29 @@ class Trainer:
                 total += xb.size(0)
         return loss_sum / max(total, 1), correct / max(total, 1)
 
-    def fit(self, X_tr, y_tr, X_val, y_val, epochs: int, batch_size: int):
+    def fit(self, C_tr, y_tr, X_val, y_val, epochs: int, batch_size: int,
+            featurize, augment=None, rng=None):
+        """Train with per-epoch augmentation.
+
+        Args:
+            C_tr: train COORDS (n,21,3). Augmented + featurized fresh each epoch.
+            X_val: pre-featurized validation matrix (n,FEATURE_DIM).
+            featurize: fn (n,21,3) -> (n,FEATURE_DIM) float32.
+            augment:   fn (n,21,3), rng -> (n,21,3); identity if None.
+        """
         torch = self.torch
-        train_loader = self._loader(X_tr, y_tr, batch_size, shuffle=True)
         val_loader = self._loader(X_val, y_val, batch_size, shuffle=False)
 
         best_val_acc = -1.0
         best_state = None
         history = []
         for epoch in range(1, epochs + 1):
+            # Re-augment in coordinate space, then derive features (single
+            # source of truth in 01). New random augmentation every epoch.
+            coords_ep = augment(C_tr, rng) if augment is not None else C_tr
+            X_tr = featurize(coords_ep).astype("float32")
+            train_loader = self._loader(X_tr, y_tr, batch_size, shuffle=True)
+
             self.model.train()
             run_loss, seen = 0.0, 0
             for xb, yb in train_loader:
@@ -274,12 +316,15 @@ def export_coreml(model, input_dim: int, class_labels: List[str], out_path: Path
     # Embed human-facing metadata so the macOS app needs no side files.
     mlmodel.author = "ASL-OS"
     mlmodel.short_description = (
-        "ASL fingerspelling/alphanumeric classifier from 63-D normalized "
-        "MediaPipe hand landmarks. Outputs the predicted character."
+        f"ASL fingerspelling/alphanumeric classifier from {input_dim}-D features "
+        "(63 palm-normalized MediaPipe landmarks + 14 engineered geometric "
+        "features). Outputs the predicted character."
     )
-    mlmodel.version = "1.0"
+    mlmodel.version = "2.0"
     mlmodel.input_description["landmarks"] = (
-        "Flattened 21x3 wrist-normalized hand landmarks (63 floats)."
+        f"{input_dim} floats: 63 wrist-normalized (21x3) landmark coords ++ 14 "
+        "engineered features (thumb-fingertip distances, fingertip-wrist "
+        "distances, finger curl angles). Build with 01's extract_features()."
     )
     # Record provenance in user-defined metadata.
     mlmodel.user_defined_metadata["num_classes"] = str(len(class_labels))
@@ -308,6 +353,9 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--hidden", type=int, nargs="+", default=[256, 128])
+    p.add_argument("--label-smoothing", type=float, default=0.05)
+    p.add_argument("--no-augment", action="store_true",
+                   help="Disable train-time augmentation (ablation).")
     p.add_argument("--cpu", action="store_true", help="Force CPU (skip MPS).")
     return p.parse_args()
 
@@ -325,10 +373,23 @@ def main() -> int:
     print(f"[config] device={device}  epochs={args.epochs}  "
           f"batch={args.batch_size}  lr={args.lr}  hidden={args.hidden}\n")
 
-    # Block 1
+    # Block 1 — load COORDS (n,21,3)
     dm = DataModule(args.npz)
-    X_tr, y_tr, X_val, y_val, X_test, y_test = dm.load()
+    C_tr, y_tr, C_val, y_val, C_test, y_test = dm.load()
     num_classes = len(dm.class_labels)
+
+    # Featurizer / augmenter from the shared 01 library (single source of truth).
+    featurize = dm.lib.features_from_coords_batch
+    augment = None if args.no_augment else dm.lib.augment_coords_batch
+    aug_rng = np.random.default_rng(RANDOM_SEED)
+    print(f"[aug] train-time augmentation: "
+          f"{'OFF' if args.no_augment else 'in-plane rot ±15° + xy/z jitter'}; "
+          f"label_smoothing={args.label_smoothing}\n")
+
+    # Pre-featurize val/test once (no augmentation on eval).
+    X_val = featurize(C_val).astype("float32")
+    X_test = featurize(C_test).astype("float32") if C_test.shape[0] else \
+        np.empty((0, dm.feature_dim), "float32")
 
     # Block 2
     model = build_mlp(dm.feature_dim, num_classes, tuple(args.hidden))
@@ -337,9 +398,12 @@ def main() -> int:
           f"({n_params:,} params)\n")
 
     # Block 3
-    trainer = Trainer(model, device, args.lr)
-    best_val_acc, _ = trainer.fit(X_tr, y_tr, X_val, y_val,
-                                  epochs=args.epochs, batch_size=args.batch_size)
+    trainer = Trainer(model, device, args.lr, label_smoothing=args.label_smoothing)
+    best_val_acc, _ = trainer.fit(
+        C_tr, y_tr, X_val, y_val,
+        epochs=args.epochs, batch_size=args.batch_size,
+        featurize=featurize, augment=augment, rng=aug_rng,
+    )
     print(f"\n[train] best validation accuracy: {best_val_acc*100:.2f}%")
 
     # Optional held-out test evaluation.

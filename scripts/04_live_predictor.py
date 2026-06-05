@@ -96,7 +96,9 @@ class LiveASLPredictor:
         camera_index: int = 0,
         min_detection_confidence: float = 0.6,
         min_tracking_confidence: float = 0.5,
-        min_confidence: float = 0.0,
+        min_confidence: float = 0.5,
+        min_margin: float = 0.15,
+        smooth_window: int = 7,
         window_name: str = "ASL-OS | Live Predictor (press 'q' to quit)",
     ) -> None:
         self.coreml_path = Path(coreml_path)
@@ -104,7 +106,16 @@ class LiveASLPredictor:
         self.camera_index = camera_index
         self.min_detection_confidence = min_detection_confidence
         self.min_tracking_confidence = min_tracking_confidence
+        # Abstain gates (kill the "confident black hole" UX):
+        #   min_confidence — top-1 probability floor
+        #   min_margin     — required gap between top-1 and top-2 probability
         self.min_confidence = min_confidence
+        self.min_margin = min_margin
+        # Temporal smoothing: average class probabilities over the last N frames
+        # so a single jittery frame can't flip the displayed letter.
+        self.smooth_window = max(1, int(smooth_window))
+        from collections import deque
+        self._prob_history = deque(maxlen=self.smooth_window)
         self.window_name = window_name
 
         # --- Shared Week-1 landmark utilities (single source of truth) -------
@@ -215,25 +226,43 @@ class LiveASLPredictor:
         self._cv2.destroyAllWindows()
 
     # --- Block 2: inference -------------------------------------------------
-    def predict(self, hand_landmarks) -> Tuple[str, float]:
-        """Run one 63-D vector through the Core ML model.
+    def predict_probs(self, hand_landmarks) -> Dict[str, float]:
+        """Run one hand through the model; return the raw {label: prob} dict.
 
-        Returns (predicted_label, confidence). Raises nothing the caller must
-        handle beyond the surrounding try/except in the loop.
+        Builds the FULL feature vector (63 coords + 14 engineered) via the shared
+        01 extractor, so train/inference features are identical by construction.
         """
-        vector = self._normalizer.normalize(hand_landmarks)  # (63,) float64
-        # Format into the model's exact input shape [1, 63] float32.
-        x = vector.reshape(1, self._feature_dim).astype(np.float32)
+        feat = self._normalizer.extract_features(hand_landmarks)   # (77,) float64
+        x = feat.reshape(1, self._feature_dim).astype(np.float32)
         out = self.model.predict({INPUT_NAME: x})
+        return out.get(OUTPUT_PROBS_NAME, {}) or {}
 
-        label = str(out.get(OUTPUT_LABEL_NAME, "?"))
-        probs = out.get(OUTPUT_PROBS_NAME, {}) or {}
-        # Confidence = probability of the predicted class.
-        if probs:
-            confidence = float(probs.get(label, max(probs.values())))
-        else:
-            confidence = 0.0
-        return label, confidence
+    def _smoothed_decision(self, probs: Dict[str, float]):
+        """Average probs over the recent window and apply abstain gates.
+
+        Returns (label_or_None, confidence, gated_bool). label is None only when
+        there is no history yet; gated=True means below confidence/margin floor.
+        """
+        self._prob_history.append(probs)
+        # Mean probability per class across the window.
+        agg: Dict[str, float] = {}
+        for frame_probs in self._prob_history:
+            for k, v in frame_probs.items():
+                agg[k] = agg.get(k, 0.0) + float(v)
+        n = len(self._prob_history)
+        for k in agg:
+            agg[k] /= n
+        if not agg:
+            return None, 0.0, True
+        ranked = sorted(agg.items(), key=lambda kv: kv[1], reverse=True)
+        top_label, top_p = ranked[0]
+        second_p = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = top_p - second_p
+        gated = (top_p < self.min_confidence) or (margin < self.min_margin)
+        return top_label, top_p, gated
+
+    def reset_smoothing(self) -> None:
+        self._prob_history.clear()
 
     # --- Block 3: rendering -------------------------------------------------
     def _draw_skeleton(self, frame, landmarks) -> None:
@@ -247,10 +276,9 @@ class LiveASLPredictor:
             cv2.circle(frame, (x, y), 4, (0, 0, 255), -1)
 
     def _draw_hud(self, frame, label: Optional[str], confidence: float,
-                  has_hand: bool) -> None:
-        """Overlay the prediction text in the upper-left corner."""
+                  has_hand: bool, gated: bool) -> None:
+        """Overlay the (smoothed, gated) prediction in the upper-left corner."""
         cv2 = self._cv2
-        # Background band for legibility.
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 70), (0, 0, 0), -1)
         if not has_hand:
             cv2.putText(frame, "No hand detected", (12, 46),
@@ -260,13 +288,13 @@ class LiveASLPredictor:
             cv2.putText(frame, "...", (12, 46),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
             return
-
-        gated = confidence < self.min_confidence
-        color = (0, 165, 255) if gated else (0, 255, 0)
-        prefix = "(low) " if gated else ""
-        text = f"{prefix}{label}   {confidence*100:5.1f}%"
-        cv2.putText(frame, text, (12, 46),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, color, 3)
+        if gated:
+            # Below confidence/margin floor -> abstain rather than guess 'M'.
+            cv2.putText(frame, f"? (uncertain {confidence*100:.0f}%)", (12, 46),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 165, 255), 2)
+            return
+        cv2.putText(frame, f"{label}   {confidence*100:5.1f}%", (12, 46),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 0), 3)
 
     # --- Main loop ----------------------------------------------------------
     def run(self) -> None:
@@ -292,6 +320,7 @@ class LiveASLPredictor:
             label: Optional[str] = None
             confidence = 0.0
             has_hand = False
+            gated = True
             try:
                 result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
                 hands = result.hand_landmarks or []
@@ -301,13 +330,18 @@ class LiveASLPredictor:
                     primary = self._canonical_hand_order(hands)[0]
                     hand_landmarks = hands[primary]
                     self._draw_skeleton(display, hand_landmarks)
-                    label, confidence = self.predict(hand_landmarks)
+                    probs = self.predict_probs(hand_landmarks)
+                    label, confidence, gated = self._smoothed_decision(probs)
+                else:
+                    # No hand -> decay the smoothing buffer so stale predictions
+                    # don't linger on screen.
+                    self.reset_smoothing()
             except Exception as exc:  # noqa: BLE001 — never crash the live loop.
                 print(f"[error] inference failed on this frame: {exc}",
                       file=sys.stderr)
-                label, confidence = None, 0.0
+                label, confidence, gated = None, 0.0, True
 
-            self._draw_hud(display, label, confidence, has_hand)
+            self._draw_hud(display, label, confidence, has_hand, gated)
             cv2.imshow(self.window_name, display)
             if (cv2.waitKey(1) & 0xFF) == ord("q"):
                 print("\n[live] 'q' pressed — shutting down.")
@@ -324,8 +358,12 @@ def _parse_args() -> argparse.Namespace:
                    help="Path to label_map.json.")
     p.add_argument("--hand-model", type=Path, default=None,
                    help="Path to hand_landmarker.task (default: shared models/).")
-    p.add_argument("--min-confidence", type=float, default=0.0,
-                   help="Dim predictions below this probability (0-1).")
+    p.add_argument("--min-confidence", type=float, default=0.5,
+                   help="Abstain when smoothed top-1 probability is below this.")
+    p.add_argument("--min-margin", type=float, default=0.15,
+                   help="Abstain when top1-top2 probability gap is below this.")
+    p.add_argument("--smooth-window", type=int, default=7,
+                   help="Frames to average for temporal smoothing (1 = off).")
     return p.parse_args()
 
 
@@ -338,6 +376,8 @@ def main() -> int:
             hand_model_path=args.hand_model,
             camera_index=args.camera,
             min_confidence=args.min_confidence,
+            min_margin=args.min_margin,
+            smooth_window=args.smooth_window,
         ) as predictor:
             predictor.run()
     except KeyboardInterrupt:
