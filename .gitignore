@@ -10,5 +10,8 @@ models/
 __pycache__/
 *.pyc
 
+# macOS filesystem noise
+.DS_Store
+
 # Generated feature datasets (derived from data/, regenerable via script 02)
 processed_data/
